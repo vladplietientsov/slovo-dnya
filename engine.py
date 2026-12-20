@@ -1,6 +1,7 @@
 """Рушій гри «Слово дня» (тип Contexto українською).
 
-Лематизація здогадок ("котів" -> "кіт") — spaCy uk_core_news_md і pymorphy3.
+Лематизація здогадок ("котів" -> "кіт") — pymorphy3. Раніше ще й spaCy,
+але його модель займала ~250 МБ і бот падав на Render (межа 512 МБ).
 Вектори — fastText cc.uk.300, лише для початкових форм (data/vectors.npy,
 див. build_vectors.py). Слово без вектора гра не знає.
 
@@ -19,14 +20,12 @@ from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
-import spacy
 from dotenv import load_dotenv
 
 load_dotenv()
 
 ROOT = Path(__file__).parent
 DATA = ROOT / "data"
-MODEL = "uk_core_news_md"
 
 # пороги для кольорів за позицією
 HOT = 10
@@ -48,11 +47,6 @@ RHYME_PENALTY = 0.05
 FIRST_HINT = 150
 
 
-@lru_cache(maxsize=1)
-def _nlp():
-    return spacy.load(MODEL)
-
-
 def _norm(word: str) -> str:
     return word.strip().lower().replace("’", "'").replace("ʼ", "'")
 
@@ -72,43 +66,57 @@ def _morph():
     return pymorphy3.MorphAnalyzer(lang="uk")
 
 
+@lru_cache(maxsize=1)
+def _preferred() -> frozenset[str]:
+    """Слова, яким віддаємо перевагу між розборами: іменники рейтингу й загадані.
+
+    "грошах" може бути від "гроші" і "гріш", "хвилям" — від "хвиля" і "хвилі".
+    У словнику рейтингу лише основні слова, без відмінкових форм, тож він і
+    вирішує. data/vocab.txt будує build_data.py; до того — лише загадані.
+    """
+    path = DATA / "vocab.txt"
+    vocab = path.read_text(encoding="utf-8").split() if path.exists() else []
+    return frozenset(vocab) | frozenset(load_secret_words())
+
+
 def lemmas(words: list[str]) -> list[tuple[str, object]]:
     """(лема, тег pymorphy3 або None) для кожного слова — пакетом, для словника.
 
     Та сама логіка, що й у lemma(), тож лема здогадки й лема у словнику
     завжди збігаються.
 
-    spaCy на окремому слові без контексту часто помиляється з частиною мови
-    й лишає слово як є ("коктейлю", "болоті"), тому основа — pymorphy3,
-    а лема від spaCy лише обирає між кількома розборами ("котів" -> "кіт",
-    а не "коти").
+    Коли розборів кілька ("котів" — "кіт" чи "коти"), обираємо слово зі
+    словника рейтингу, а серед рівних — частіше (data/words.txt іде
+    в частотному порядку).
     """
     morph = _morph()
-    normed = [_norm(w) for w in words]
+    freq = _vectors()[0]
+    preferred = _preferred()
     out = []
-    for w, doc in zip(normed, _nlp().pipe(normed, batch_size=1000)):
-        spacy_lem = _norm(doc[0].lemma_) if doc else w
+    for w in (_norm(x) for x in words):
         parses = [p for p in morph.parse(w) if morph.word_is_known(p.normal_form)]
         if not parses:
-            out.append((spacy_lem, None))
+            out.append((w, None))
             continue
         # імена й прізвища pymorphy3 часто ставить першими ("кіт", "король",
-        # "люди" -> "Люда"), і spaCy з ним погоджується; звичайне слово важливіше
+        # "люди" -> "Люда"); звичайне слово важливіше
         common = [p for p in parses if not _NAME_TAGS & p.tag.grammemes]
         parses = common or parses
         by_form = {p.normal_form: p for p in reversed(parses)}
-        own = next((p for p in parses if p.normal_form == w), None)
-        alt = by_form.get(spacy_lem) if spacy_lem != w else None
+        order = list(by_form)
+        if w in by_form and w in freq and "Pltm" not in by_form[w].tag:
+            guess = w                # слово вже в початковій формі
+        else:
+            guess = min(order, key=lambda f: (
+                f not in preferred, f not in freq, freq.get(f, 0), order.index(f)))
+        own = by_form.get(w)
+        alt = by_form.get(guess) if guess != w else None
         if own is not None and "Pltm" in own.tag and not (alt and "anim" in alt.tag):
             # лише множина: "сани", а не "сан"; але множина істот —
             # звичайна: "коти" -> "кіт", а не рідкісне взуття "коти"
             p = own
-        elif spacy_lem != w and spacy_lem in by_form:
-            p = by_form[spacy_lem]   # spaCy щось змінив, і pymorphy3 згоден
-        elif w in by_form:
-            p = by_form[w]           # слово вже в початковій формі
         else:
-            p = parses[0]
+            p = by_form[guess]
         out.append((p.normal_form, p.tag))
     return out
 
@@ -334,6 +342,10 @@ class Game:
     def resolve(self, word: str) -> str | None:
         """Лема здогадки, яку знає гра, або None ("теремоек")."""
         w = _norm(word)
+        # неоднозначна форма, що може бути загаданим словом, — це воно:
+        # "роботи" і від "робота", і від "робот"
+        if any(p.normal_form == self.secret for p in _morph().parse(w)):
+            return self.secret
         # сама форма — для слів лише у множині: "сани" pymorphy3 зводить до "сан"
         candidates = [lemma(word), w]
         for v in _g_variants(w):
