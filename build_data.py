@@ -3,6 +3,8 @@
 Створює:
   data/vocab.txt - словник для рейтингу: найчастіші іменники, без
                    зменшувальних форм ("чемоданчик") і хибних лем ("острови")
+  data/axes.npy, data/hub.npy, data/anchors.json - пораховане наперед для
+                   рушія, щоб бот на слабкому сервері стартував швидко
 
 Рейтинг будуємо лише з іменників: загадані слова — іменники, і поруч мають
 стояти пов'язані за змістом речі ("годинник" -> "циферблат", "будильник"),
@@ -15,8 +17,11 @@
 """
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
+
+import numpy as np
 
 ROOT = Path(__file__).parent
 DATA = ROOT / "data"
@@ -59,6 +64,18 @@ KEEP_WORDS = {"рот", "пані", "ставка", "струмок", "корі�
 # слова, що стоять близько до всього підряд і засмічують рейтинг
 # ("грудка" була в топ-100 у кожного десятого загаданого)
 NOISE_WORDS = {"грудка", "ступка", "горнятко"}
+# не іменники за змістом (прийменники, прислівники) і русизми, які
+# pymorphy3 вважає іменниками: гравець таких "найближчих слів" не зрозуміє
+NOT_NOUNS = set("""
+про під ніж перед кілька добре мати раз краще онлайн поза коло грати вільно
+сто відмінно неминуче охоче пішки мило підряд верх гаряче гаразд ген поперек
+усюди ато ага ліньки форте інкогніто найнеобхідніше візаві офлайн хард треба
+час ять номеабсцес женщина мужчина солона єри тис близькі місцеві дорослі
+""".split()) - {"час", "мати", "раз", "коло"}
+# скільки спільних для всіх слів напрямків прибираємо з векторів
+AXES = 4
+# з кількома найближчими словами порівнюємо, щоб знайти "близькі до всього"
+HUB_NEIGHBORS = 20
 
 
 def _more_frequent(a: str, b: str) -> bool:
@@ -153,7 +170,7 @@ def build_vocab() -> list[str]:
     vocab: list[str] = []
     # data/words.txt — леми з векторами в частотному порядку
     for w in (DATA / "words.txt").read_text(encoding="utf-8").splitlines():
-        if len(w) < 3 or w in aliases or w in NOISE_WORDS or not is_plain_noun(w):
+        if len(w) < 3 or w in aliases or w in NOISE_WORDS or w in NOT_NOUNS or not is_plain_noun(w):
             continue
         if w not in KEEP_WORDS and (is_diminutive(w) or is_other_form(w)):
             continue
@@ -163,9 +180,47 @@ def build_vocab() -> list[str]:
     return vocab
 
 
+def build_axes(vocab: list[str]) -> np.ndarray:
+    """Перший рядок — середній вектор словника, далі — головні осі."""
+    import engine
+
+    index, matrix = engine._vectors()
+    x = matrix[[index[w] for w in vocab]].astype(np.float32)
+    mean = x.mean(axis=0)
+    _, _, axes = np.linalg.svd(x - mean, full_matrices=False)
+    return np.vstack([mean, axes[:AXES]]).astype(np.float32)
+
+
+def build_hub(vocab: list[str]) -> np.ndarray:
+    """Штраф кожного відомого слова: середня схожість із найближчими словами
+    словника (слова, що стоять поруч з усім підряд) плюс рідкість."""
+    import engine
+
+    index, matrix = engine._vectors()
+    ref = engine._clean(matrix[[index[w] for w in vocab]])
+    near = np.empty(len(matrix), dtype=np.float32)
+    for i in range(0, len(matrix), 2000):
+        sims = engine._clean(matrix[i:i + 2000]) @ ref.T
+        # найближче — саме слово, тож його не рахуємо
+        top = np.partition(sims, -HUB_NEIGHBORS - 1, axis=1)[:, -HUB_NEIGHBORS - 1:]
+        near[i:i + 2000] = np.sort(top, axis=1)[:, :-1].mean(axis=1)
+    rare = np.log(np.arange(len(matrix)) + 200.0)
+    rare = (rare - rare.min()) / (rare.max() - rare.min())
+    return (engine.W_HUB * near + engine.RARE_PENALTY * rare).astype(np.float32)
+
+
 def main() -> None:
+    import engine
+
     vocab = build_vocab()
     (DATA / "vocab.txt").write_text("\n".join(vocab), encoding="utf-8")
+    engine._preferred.cache_clear()
+    np.save(DATA / "axes.npy", build_axes(vocab))
+    engine._axes.cache_clear()
+    np.save(DATA / "hub.npy", build_hub(vocab))
+    anchors = {w: engine.anchors_for(w) for w in engine._associations()}
+    (DATA / "anchors.json").write_text(
+        json.dumps(anchors, ensure_ascii=False), encoding="utf-8")
     print(f"Словник для рейтингу: {len(vocab)} -> data/vocab.txt")
 
 

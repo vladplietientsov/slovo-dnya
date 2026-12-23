@@ -6,6 +6,7 @@ __pycache__/
 # згенеровані / завантажувані дані
 uk_50k.txt
 data/vocab.txt
+data/anchors.json
 data/*.npy
 # вектори слів збираються локально з моделі на 1.2 ГБ, тож вони в репо
 !data/vectors.npy

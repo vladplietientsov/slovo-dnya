@@ -7,3 +7,6 @@ pymorphy3-dicts-uk
 # webhooks — вбудований веб-сервер для роботи на Render
 python-telegram-bot[webhooks]~=22.8
 python-dotenv>=1.0
+
+# картинка результату після гри (card.py)
+pillow>=10

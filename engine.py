@@ -13,7 +13,10 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
+import math
 import os
+from collections import Counter
 from dataclasses import dataclass
 from datetime import date
 from functools import lru_cache
@@ -35,16 +38,24 @@ YELLOW = 1000
 # Рейтинг = суміш двох схожостей (див. Game._scores):
 #   W_BASE  - вектор слова проти вектора загаданого;
 #   W_ASSOC - вектор слова проти асоціацій із data/associations.txt.
-W_BASE = 0.55
-W_ASSOC = 0.45
+# Ваги підібрані вимірюванням: test_ranking.py ховає половину асоціацій і
+# дивиться, як високо рейтинг ставить сховані.
+W_BASE = 0.4
+W_ASSOC = 0.6
 # скільки найближчих асоціацій усереднюємо для одного слова
-ASSOC_TOP = 3
+ASSOC_TOP = 4
 # надбавка самим асоціаціям: перша у списку — найбільша, остання — найменша
-ASSOC_BONUS = (0.16, 0.06)
+ASSOC_BONUS = (0.40, 0.20)
 # штраф слову, що лише римується із загаданим ("ковадло" / "повидло")
 RHYME_PENALTY = 0.05
-# з якої позиції починається перша підказка, коли здогадок ще немає
-FIRST_HINT = 150
+# штраф словам, близьким до всього підряд, і рідкісним (data/hub.npy)
+W_HUB = 0.5
+RARE_PENALTY = 0.1
+# граф асоціацій: списки інших загаданих слів теж кажуть, що з чим пов'язане
+G_REVERSE = 0.10   # загадане є у списку цього слова: "ручка: ... зошит"
+G_SHARED = 0.04    # спільна асоціація: "зошит" і "книга" обидва мають "сторінка"
+G_SECOND = 0.04    # асоціація асоціації
+G_MAX = 4          # більше збігів уже не додають
 
 
 def _norm(word: str) -> str:
@@ -76,7 +87,8 @@ def _preferred() -> frozenset[str]:
     """
     path = DATA / "vocab.txt"
     vocab = path.read_text(encoding="utf-8").split() if path.exists() else []
-    return frozenset(vocab) | frozenset(load_secret_words())
+    return (frozenset(vocab) | frozenset(load_secret_words())
+            | frozenset(load_festive_words()))
 
 
 def lemmas(words: list[str]) -> list[tuple[str, object]]:
@@ -185,7 +197,9 @@ def anchors_for(secret: str) -> list[str]:
     if not raw:
         return []
     out: list[str] = []
-    for w, (lem, _) in zip(raw, lemmas(raw)):
+    for w, (lem, tag) in zip(raw, lemmas(raw)):
+        if not is_known(w) and tag is not None and tag.POS in {"VERB", "INFN"}:
+            continue  # "протяг" без вектора звівся б до дієслова "протягти"
         # слово як є важливіше за лему: "ковзани" pymorphy3 зводить до "ковзан"
         w = next((base_word(c) for c in (w, lem) if is_known(base_word(c))), None)
         if w and w != secret and w not in out:
@@ -193,17 +207,77 @@ def anchors_for(secret: str) -> list[str]:
     return out
 
 
+@lru_cache(maxsize=1)
+def _graph() -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+    """(загадане -> асоціації, асоціація -> загадані) для всіх слів."""
+    path = DATA / "anchors.json"  # готує build_data.py, щоб не рахувати при старті
+    if path.exists():
+        fwd = json.loads(path.read_text(encoding="utf-8"))
+    else:
+        fwd = {w: anchors_for(w) for w in _associations()}
+    back: dict[str, list[str]] = {}
+    for w, near in fwd.items():
+        for a in near:
+            back.setdefault(a, []).append(w)
+    return fwd, back
+
+
+@lru_cache(maxsize=1)
+def _axes() -> tuple[np.ndarray, np.ndarray]:
+    """(середній вектор, головні осі) — те, що спільне в усіх слів.
+
+    Ці напрямки не несуть змісту, але через них чужі слова виглядають
+    схожими; без них рейтинг чистіший. Готує build_data.py.
+    """
+    m = np.load(DATA / "axes.npy")
+    return m[0], m[1:]
+
+
+def _clean(matrix: np.ndarray) -> np.ndarray:
+    """Вектори без спільної для всіх слів частини, знову одиничні."""
+    mean, axes = _axes()
+    x = matrix.astype(np.float32) - mean
+    x -= (x @ axes.T) @ axes
+    return x / np.linalg.norm(x, axis=1, keepdims=True)
+
+
+@lru_cache(maxsize=1)
+def _hub() -> np.ndarray:
+    """Штраф кожного слова з data/words.txt: "близьке до всього" + рідкість."""
+    return np.load(DATA / "hub.npy")
+
+
 def _rhymes(a: str, b: str) -> bool:
     """Спільне закінчення з 3 літер: "брова" / "корова"."""
     return len(a) >= 3 and len(b) >= 3 and a[-3:] == b[-3:]
 
 
-def load_secret_words() -> list[str]:
+def _word_list(name: str) -> list[str]:
     return [
         w.strip()
-        for w in (DATA / "secret_words.txt").read_text(encoding="utf-8").splitlines()
-        if w.strip()
+        for w in (DATA / name).read_text(encoding="utf-8").splitlines()
+        if w.strip() and not w.startswith("#")
     ]
+
+
+def load_secret_words() -> list[str]:
+    return _word_list("secret_words.txt")
+
+
+def load_festive_words() -> list[str]:
+    """Новорічний набір: грає лише у свята (див. is_festive) і в дуелях."""
+    return _word_list("festive_words.txt")
+
+
+def is_festive(day: date) -> bool:
+    """Від Святвечора до Водохреща."""
+    return (day.month, day.day) >= (12, 24) or (day.month, day.day) <= (1, 6)
+
+
+def closeness(rank: int, total: int) -> float:
+    """Близькість від 0 до 1. Шкала логарифмічна: різниця між 5 і 50 важить
+    більше, ніж між 5000 і 5050."""
+    return max(0.0, min(1.0, 1 - math.log(max(rank, 1)) / math.log(max(total, 2))))
 
 
 def daily_secret(day: date | None = None, round_no: int = 0) -> str:
@@ -229,15 +303,19 @@ def daily_secret(day: date | None = None, round_no: int = 0) -> str:
     return words[i]
 
 
-def pick_secret(key: str, history: list[str]) -> str:
+def pick_secret(key: str, history: list[str], festive: bool = False) -> str:
     """Слово для раунду key, якого ще не було в history (старі — першими).
+
+    festive=True бере слово з новорічного набору, поки там є невживані.
 
     daily_secret() дивився лише на свій день, і за кілька тижнів слова
     почали повторюватись. Тепер обираємо з невживаних, а коли всі вже були,
     — з тих, що грались найдавніше (поза останньою половиною списку).
     """
-    words = load_secret_words()
     used = set(history)
+    words = load_festive_words() if festive else []
+    if all(w in used for w in words):
+        words = load_secret_words()
     if all(w in used for w in words):
         used = set(history[-(len(words) // 2):])
     left = [w for w in words if w not in used]
@@ -277,29 +355,32 @@ def rank_emoji(rank: int) -> str:
 class Game:
     """Рейтинг усіх слів словника відносно одного загаданого слова.
 
-    Оцінка слова — суміш двох схожостей:
-      * з вектором самого загаданого слова (fastText): знаходить слова того
-        самого типу — "лікар" -> "хірург", "терапевт";
-      * з асоціаціями з data/associations.txt: знаходить пов'язані за змістом
-        — "брова" -> "око", "вія", "лоб", яких вектори поруч не ставлять.
-    Самі асоціації отримують надбавку, тож стоять у верхній частині рейтингу.
-    Слова без списку асоціацій ранжуються лише за вектором, як раніше.
+    Оцінка слова складається з чотирьох частин:
+      * схожість із загаданим словом (fastText): знаходить слова того самого
+        типу — "лікар" -> "хірург", "терапевт";
+      * схожість з асоціаціями з data/associations.txt: знаходить пов'язані
+        за змістом — "брова" -> "око", "вія", "лоб";
+      * граф асоціацій: списки інших загаданих слів підказують зв'язки, яких
+        вектори не бачать — "зошит" і "парта" зустрічаються біля "школа";
+      * штраф словам, що близькі до всього підряд, і рідкісним.
+    Самі асоціації отримують надбавку, тож відкривають рейтинг.
     """
 
     def __init__(self, secret: str, vocab_path: Path | None = None):
         self.secret = lemma(secret)
         if not is_known(self.secret) and is_known(_norm(secret)):
             self.secret = _norm(secret)
-        self._secret_vec = _vector(self.secret)
+        self._secret_vec = _clean(_vector(self.secret)[None, :])[0]
 
         self.anchors = anchors_for(self.secret)
         n = len(self.anchors)
-        lo, hi = ASSOC_BONUS[1], ASSOC_BONUS[0]
+        hi, lo = ASSOC_BONUS
         self._bonus = {
             w: hi - (hi - lo) * i / max(1, n - 1) for i, w in enumerate(self.anchors)
         }
+        self._linked = self._links()
         self._anchor_mat = (
-            np.vstack([_vector(w) for w in self.anchors]) if n else None
+            _clean(np.vstack([_vector(w) for w in self.anchors])) if n else None
         )
 
         vocab_path = vocab_path or (DATA / "vocab.txt")
@@ -322,20 +403,42 @@ class Game:
         # слова від найближчого до найдальшого
         self._order = np.argsort(-self._vocab_sims, kind="stable")
 
+    def _links(self) -> dict[str, float]:
+        """Надбавки словам, пов'язаним через списки асоціацій інших слів."""
+        fwd, back = _graph()
+        shared: Counter[str] = Counter()
+        second: Counter[str] = Counter()
+        for a in [self.secret, *self.anchors]:
+            shared.update(back.get(a, []))
+        for a in self.anchors:
+            second.update(fwd.get(a, []))
+        out: Counter[str] = Counter()
+        for w in back.get(self.secret, []):
+            out[w] += G_REVERSE
+        for w, c in shared.items():
+            out[w] += G_SHARED * min(c, G_MAX)
+        for w, c in second.items():
+            out[w] += G_SECOND * min(c, G_MAX)
+        out.pop(self.secret, None)
+        return dict(out)
+
     def _scores(self, words: list[str], matrix: np.ndarray) -> np.ndarray:
         """Оцінка близькості кожного слова до загаданого (більше — ближче)."""
-        base = matrix @ self._secret_vec
-        if self._anchor_mat is None:
-            return base
-        sims = matrix @ self._anchor_mat.T
-        k = min(ASSOC_TOP, sims.shape[1])
-        # середнє з k найближчих асоціацій: слово має бути поруч із кількома
-        assoc = np.sort(sims, axis=1)[:, -k:].mean(axis=1)
-        score = W_BASE * base + W_ASSOC * assoc
+        index = _vectors()[0]
+        matrix = _clean(matrix)
+        score = matrix @ self._secret_vec
+        if self._anchor_mat is not None:
+            sims = matrix @ self._anchor_mat.T
+            k = min(ASSOC_TOP, sims.shape[1])
+            # середнє з k найближчих асоціацій: слово має бути поруч із кількома
+            assoc = np.sort(sims, axis=1)[:, -k:].mean(axis=1)
+            score = W_BASE * score + W_ASSOC * assoc
+        score = score - _hub()[[index[w] for w in words]]
         for i, w in enumerate(words):
+            score[i] += self._linked.get(w, 0.0)
             if w in self._bonus:
                 score[i] += self._bonus[w]
-            elif _rhymes(w, self.secret):
+            elif w not in self._linked and _rhymes(w, self.secret):
                 score[i] -= RHYME_PENALTY
         return score
 
@@ -385,27 +488,3 @@ class Game:
     def word_at(self, rank: int) -> str:
         """Слово на позиції rank (2 — найближче до загаданого)."""
         return self.vocab[self._order[rank - 2]]
-
-    def hint(self, best_rank: int | None,
-             guessed: set[str] | frozenset[str] = frozenset()) -> tuple[str, int] | None:
-        """Слово, ближче за найкращу здогадку гравця (але не відповідь).
-
-        Ціль — удвічі ближче за найкращу позицію. Слова, які гравець уже
-        називав, і ті, що римуються із загаданим, пропускаємо. None — ближче
-        вже нікуди: найкраща здогадка стоїть одразу за відповіддю.
-        """
-        limit = len(self.vocab) + 2 if best_rank is None else best_rank
-        target = FIRST_HINT if best_rank is None else max(2, best_rank // 2)
-        target = min(target, limit - 1)
-
-        def ok(rank: int) -> bool:
-            w = self.word_at(rank)
-            return w not in guessed and (
-                w in self._bonus or not _rhymes(w, self.secret)
-            )
-
-        # спершу від цілі в бік відповіді, потім — назад до найкращої здогадки
-        for rank in [*range(target, 1, -1), *range(target + 1, limit)]:
-            if ok(rank):
-                return self.word_at(rank), rank
-        return None
