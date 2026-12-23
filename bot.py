@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from datetime import date
 from zoneinfo import ZoneInfo
 
+import httpx
 from dotenv import load_dotenv
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatAction
@@ -63,6 +64,9 @@ FINISHED_FOR_NEW_ROUND = 2
 
 # скільки часу дуель чекає на відповідь і скільки триває після згоди
 DUEL_SECONDS = 24 * 3600
+
+# безкоштовний Render присипляє сервер після 15 хв без вхідних запитів
+KEEP_AWAKE_SECONDS = 10 * 60
 
 STARTED = time.time()
 
@@ -933,7 +937,28 @@ async def refresh_ranks(rnd: str, game: engine.Game) -> None:
             storage.set_rank(rnd, lem, g.rank)
 
 
+async def keep_awake(url: str) -> None:
+    """Сам себе пінгує через публічну адресу, щоб Render не приспав сервер:
+    запит Telegram на вебхук сплячий сервер будить ненадійно."""
+    async with httpx.AsyncClient(timeout=30) as client:
+        while True:
+            await asyncio.sleep(KEEP_AWAKE_SECONDS)
+            try:
+                # 404 — теж добре: важливо лише, що запит дійшов до сервера
+                await client.get(url)
+            except httpx.HTTPError as e:
+                log.warning("Пінг не вдався: %r", e)
+
+
+async def _post_stop(app: Application) -> None:
+    task = app.bot_data.pop("keep_awake", None)
+    if task:
+        task.cancel()
+
+
 async def _post_init(app: Application) -> None:
+    if WEBHOOK_URL:
+        app.bot_data["keep_awake"] = asyncio.create_task(keep_awake(WEBHOOK_URL))
     try:
         log.info("Вебхук до старту: %s", await webhook_report(app.bot))
         await app.bot.set_my_commands([BotCommand(c, t) for c, t in COMMANDS])
@@ -947,7 +972,7 @@ async def _post_init(app: Application) -> None:
 
 def build_app(builder=None) -> Application:
     builder = builder or Application.builder().token(TOKEN)
-    app = builder.post_init(_post_init).build()
+    app = builder.post_init(_post_init).post_stop(_post_stop).build()
     app.add_handler(TypeHandler(Update, guard), group=-1)
     for name, handler in [
         ("start", cmd_help), ("help", cmd_help), ("words", cmd_words),
