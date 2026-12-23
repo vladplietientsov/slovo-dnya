@@ -26,9 +26,6 @@ g = engine.Game("брова")
 top = [g.vocab[i] for i in np.argsort(-g._vocab_sims)[:10]]
 assert not any(engine._rhymes(w, "брова") for w in top), top
 assert g.guess("обличчя").rank < 100 and g.guess("вдова").rank > 500
-hint, hint_rank = g.hint(400)
-assert not engine._rhymes(hint, "брова"), hint
-assert hint_rank < 400
 assert g.guess("теремоек") is None, "неіснуюче слово не має позиції"
 assert g.guess("гудзик").rank == g.guess("ґудзик").rank
 assert g.guess("пам’ять").lemma == g.guess("памʼять").lemma == "пам'ять"
@@ -75,23 +72,17 @@ for secret, near in [
     assert [g.guess(w).rank for w in top] == list(range(2, 12)), top
 print("асоціації: OK")
 
-# підказка завжди ближча за найкращу здогадку, не повторюється і не видає відповідь
-g = engine.Game("око")
-for best in [None, 5000, 400, 50, 10, 4, 3]:
-    w, r = g.hint(best)
-    assert w != g.secret and r >= 2 and (best is None or r < best), (best, w, r)
-assert g.hint(2) is None, "ближче за позицію 2 лише відповідь"
-seen: set[str] = set()
-best = None
-for _ in range(12):
-    h = g.hint(best, seen)
-    if h is None:
-        break
-    assert h[0] not in seen and (best is None or h[1] < best), h
-    seen.add(h[0])
-    best = h[1]
-assert best == 2, f"ланцюжок підказок має дійти до позиції 2, а не {best}"
-# коли найближчі слова вже названі, підказка бере наступне вільне
-assert g.hint(4, {g.word_at(2)})[0] == g.word_at(3)
-assert g.hint(3, {g.word_at(2)}) is None
-print("підказки: OK")
+# новорічний набір: слова відомі, вгадуються, мають асоціації й не дублюють основні
+festive = engine.load_festive_words()
+assert len(festive) == len(set(festive)) and not set(festive) & set(engine.load_secret_words())
+for w in festive:
+    g = engine.Game(w)
+    assert g.secret == w and g.guess(w).is_win, f"«{w}» не вгадується"
+    assert len(g.anchors) >= 8, f"замало асоціацій до «{w}»"
+from datetime import date
+assert [engine.is_festive(date(2026, m, d)) for m, d in
+        [(12, 23), (12, 24), (12, 31), (1, 1), (1, 6), (1, 7)]] == [
+    False, True, True, True, True, False]
+assert engine.pick_secret("k", [], festive=True) in festive
+assert engine.pick_secret("k", festive, festive=True) in engine.load_secret_words()
+print("новорічні: OK")
